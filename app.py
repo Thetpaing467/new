@@ -1,28 +1,15 @@
-"""Recap CLI (slim): Whisper -> Gemini (manual) -> Edge TTS -> smart-sync render -> auto split.
+"""Kaggle-ready RecapVerse app: Whisper -> Gemini (manual) -> Edge TTS -> render.
 
 Languages: Burmese (my) / German (de) / English (en) / Spanish (es)
 Sources: YouTube / TikTok (yt-dlp), Rednote, local file
 
-Usage: python recap.py run <video|url> -d work/ep1 --lang my
-       python recap.py run <video|url> -d work/ep1 --lang de
-       python recap.py run <video|url> -d work/ep1 --lang en
-       python recap.py run <video|url> -d work/ep1 --lang es
-       python recap.py ui            (Gradio web UI, dark mode)
+Usage: python app.py run <video|url> -d work/ep1 --lang my
+       python app.py run <video|url> -d work/ep1 --lang de
+       python app.py run <video|url> -d work/ep1 --lang en
+       python app.py run <video|url> -d work/ep1 --lang es
+       python app.py ui             (Gradio web UI, dark mode)
 """
-try:
-    import spaces
-except ImportError:
-    class _SpacesFallback:
-        @staticmethod
-        def GPU(func):
-            return func
-    spaces = _SpacesFallback()
-
-@spaces.GPU
-def _gpu_placeholder():
-    return 0
-
-__version__ = "1.27.4"
+__version__ = "1.28.2"
 
 import argparse
 import asyncio
@@ -42,7 +29,7 @@ import time
 import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, asdict, fields
+from dataclasses import dataclass, asdict, fields, replace
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -57,6 +44,8 @@ TARGET, MAXD = 4.2, 5.6
 SUB_LINES = 2
 PREVIEW_SECS = 30.0
 CHUNK = 100
+SUBTITLE_START_DELAY = 0.35  # avoid showing source captions just before Whisper's estimated speech onset
+SUBTITLE_END_TRIM = 0.10
 
 ASPECTS = {"free": None, "9:16": 9 / 16, "1:1": 1.0, "4:5": 4 / 5,
            "3:4": 3 / 4, "16:9": 16 / 9, "4:3": 4 / 3}
@@ -225,10 +214,15 @@ _STORY_MY = (
     "copy dialogue as direct speech and do not use quotation marks. Use natural reporting verbs such "
     "as လို့ ပြောပါတယ်၊ လို့ မေးပါတယ်၊ လို့ ဖြေပါတယ်၊ လို့ သတိပေးပါတယ်၊ လို့ အော်ပါတယ် or simply "
     "describe the action when the speaker is obvious. "
-    "LANGUAGE: use only natural spoken Burmese in Myanmar Unicode. Do not use ကျွန်တော် or ဗျ. "
-    "Use modern everyday Burmese, not literary or textbook wording. Write short-to-medium sentences, "
-    "with ၊ at natural breathing points and ။ at the end. Most lines should end with ပါတယ်။, with "
-    "တယ်။ or ပါဘူး။ used naturally for variety. Never end narration with ၏ or သည်။. "
+    "LANGUAGE AND LINE ENDINGS: use only natural spoken Burmese in Myanmar Unicode. Do not use "
+    "ကျွန်တော် or ဗျ. Use modern everyday Burmese, not literary or textbook wording. Write "
+    "short-to-medium narration with ၊ at natural breathing points. In the middle of the recap, do "
+    "not make every numbered line end with တယ်။ or ပါတယ်။. Let connected narration flow into the "
+    "next line by varying natural Burmese linking phrases and transitions, such as ပြီးတော့၊ "
+    "အဲ့ဒီနောက်မှာတော့၊ ဒါပေမဲ့၊ တစ်ဖက်မှာတော့၊ မကြာခင်မှာပဲ၊ အဲ့ဒီအချိန်မှာ and ဒီလိုနဲ့, "
+    "choosing only what fits the meaning. Do not force an awkward connector onto every line. "
+    "Reserve a natural တယ်။ ending for the final numbered line of the complete recap; do not end "
+    "earlier lines with တယ်။ just out of habit. Never end narration with ၏ or သည်။. "
     "NUMBERS: write numbers as Burmese words. Keep every important plot point, but remove filler, "
     "repetition and small talk. The result should feel like a polished social-media drama recap, "
     "not a transcript or literal translation. "
@@ -422,6 +416,12 @@ def _tail(script, accent, story):
         "no language label.\n\n"
     )
 
+EN_EDGE_VOICES = [
+    ("en-US-BrianMultilingualNeural", "Brian Multilingual (en-US)"),
+    ("en-US-EmmaNeural", "Emma (en-US)"),
+    ("en-GB-SoniaNeural", "Sonia (female, UK)"),
+]
+
 LANG_CONF = {
     "my": {
         "name": "Burmese", "label": "မြန်မာ",
@@ -439,16 +439,19 @@ LANG_CONF = {
             "line below into natural spoken Burmese recap narration (calm third-person storyteller "
             "style). "
             + _tail(script="use ONLY Burmese script (Myanmar Unicode), no English/Chinese letters.",
-                    accent=("Speak calm, clear, everyday Burmese like a recap narrator. Mostly end lines "
-                            "with ပါတယ်။ Do not translate word by word: translate the meaning and "
-                            "feeling, and turn idioms into natural Burmese. Use '၊' at breath points "
-                            "and '။' at the end."),
+                    accent=("Speak calm, clear, everyday Burmese like a recap narrator. In the middle "
+                            "of the recap, use varied natural linking phrases so lines flow onward; "
+                            "reserve a natural တယ်။ ending for the final numbered line only. Do not "
+                            "translate word by word: translate the meaning and feeling, and turn idioms "
+                            "into natural Burmese. Use '၊' at breath points and '။' at the end."),
                     story=_STORY_MY)
         ),
         "chunk_note": (
             _RECAP_NOTE +
-            "Keep the same calm third-person recap voice, the same ending style (mostly ပါတယ်။), "
-            "and the same name spellings as the other parts. Never use ကျွန်တော် or ဗျ. "
+            "Keep the same calm third-person recap voice and name spellings as the other parts. "
+            "Do not habitually end middle lines with တယ်။ or ပါတယ်။; use varied natural Burmese "
+            "connectors so the narration flows onward. Only the final numbered line of the complete "
+            "recap should end naturally with တယ်။ Never use ကျွန်တော် or ဗျ. "
             "When a name is unknown never write လူတစ်ယောက် — use a role word or leave the subject out."
         ),
         "font_keys": ("padauk", "myanmar", "pyidaung", "notosansmyanmar", "myanmarpadaung"),
@@ -490,12 +493,7 @@ LANG_CONF = {
         "name": "English", "label": "အင်္ဂလိပ်",
         "sample": "This is a sample subtitle line.",
         "rate": 5, "trim": TRIM_EN,
-        "edge_voices": [("en-US-GuyNeural", "Guy (male, US)"),
-                        ("en-GB-SoniaNeural", "Sonia (female, UK)"),
-                        ("en-US-AriaNeural", "Aria (female, US)"),
-                        ("en-US-JennyNeural", "Jenny (female, US)"),
-                        ("en-GB-RyanNeural", "Ryan (male, UK)"),
-                        ("en-AU-NatashaNeural", "Natasha (female, AU)")],
+        "edge_voices": EN_EDGE_VOICES,
         "sentence_end": r"(?<=[.!?])\s+",
         "prompt": (
             "You are a dramatic English drama-recap narrator for a YouTube/TikTok recap "
@@ -616,6 +614,8 @@ class Settings:
     voice_db: float = 0.0
     bgm: str = ""
     bgm_vol: float = 0.25
+    bg_original: bool = False
+    bg_vol: float = 1.0            # မူရင်း background ပမာဏ (1.0 = အသံထက် ~10 dB တိုး)
     duck: bool = True
     height: int = 720
     aspect: str = "9:16"
@@ -701,6 +701,10 @@ def fmt_t(sec):
 def clean_text(text, lang="my"):
     return re.sub(LANG_CONF[lang]["clean"], "", text).strip()
 
+
+def _sub_base(W, H):
+    """Subtitle size base: match 9:16 sizing on both portrait and landscape."""
+    return W if W <= H else int(H * 9 / 16)
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -907,16 +911,14 @@ def build_overlay(text, W, H, font_path, fs, pos_y, alpha=140, color=GOLD,
         lines = wrap_text(text, font, bw - 2 * pad_x, is_mm)
     if not lines:
         return None
-    radius = max(4, int(fs * 0.30))
+    feather = max(6.0, fs * 0.55)
     m = Image.new("L", (bw, bh), 0)
-    ImageDraw.Draw(m).rounded_rectangle([0, 0, bw - 1, bh - 1], radius=radius, fill=255)
-    mask = cv2.GaussianBlur(np.array(m).astype(np.float32) / 255.0, (0, 0), 0.8)
-    inner = Image.new("L", (bw, bh), 0)
-    ImageDraw.Draw(inner).rounded_rectangle([2, 2, bw - 3, bh - 3],
-                                            radius=max(2, radius - 2), fill=255)
-    inner = cv2.GaussianBlur(np.array(inner).astype(np.float32) / 255.0, (0, 0), 0.8)
-    grad = np.linspace(1.0, 0.25, bh, dtype=np.float32)[:, None]
-    edge = np.clip(mask - inner, 0.0, 1.0) * grad * 0.40
+    ImageDraw.Draw(m).rounded_rectangle(
+        [int(feather * 1.2), int(feather * 0.9),
+         bw - 1 - int(feather * 1.2), bh - 1 - int(feather * 0.9)],
+        radius=max(4, int(fs * 0.5)), fill=255)
+    mask = cv2.GaussianBlur(np.array(m).astype(np.float32) / 255.0, (0, 0), feather)
+    edge = np.zeros_like(mask)
     sheen = (np.linspace(16.0, 0.0, bh, dtype=np.float32))[:, None, None]
     img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -947,7 +949,7 @@ def build_overlay(text, W, H, font_path, fs, pos_y, alpha=140, color=GOLD,
             "mask": box_mask[:, :, None], "edge": box_edge[:, :, None],
             "sheen": box_sheen,
             "tint_a": max(0.0, min(float(alpha) / 255.0, 1.0)) if box else 0.0,
-            "sigma": max(3.0, fs * 0.30),
+            "sigma": max(6.0, fs * 0.9),
             "inv": 1.0 - a, "pre": bgr * a, "tm": tm,
             "xs": np.arange(bw, dtype=np.float32)[None, :, None]}
 
@@ -962,7 +964,7 @@ def blend_overlay(fr, ov, p=None):
     small = cv2.GaussianBlur(small, (0, 0), max(1.0, ov["sigma"] / sc))
     blur = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
     ta = ov["tint_a"]
-    glass = blur * (1.0 - ta) + GLASS_TINT * ta + ov["sheen"]
+    glass = blur * (1.0 - ta * 0.35) + GLASS_TINT * (ta * 0.35)
     reg = base.astype(np.float32) * (1.0 - ov["mask"]) + glass * ov["mask"]
     reg = reg * (1.0 - ov["edge"]) + 255.0 * ov["edge"]
     reg = reg * ov["inv"] + ov["pre"]
@@ -1338,6 +1340,12 @@ def get_model(size):
                                      cpu_threads=2)
     return _MODELS[size]
 
+def _seg_times(s):
+    words = getattr(s, "words", None) or []
+    if words:
+        return words[0].start, words[-1].end
+    return s.start, s.end
+
 def _run(wm, audio, lang, fast, vdur, progress):
     raw = []
     if fast:
@@ -1345,20 +1353,24 @@ def _run(wm, audio, lang, fast, vdur, progress):
             from faster_whisper import BatchedInferencePipeline
             pipe = BatchedInferencePipeline(model=wm)
             segs, info = pipe.transcribe(audio, language=lang, beam_size=1,
-                                         batch_size=8, without_timestamps=False)
+                                         batch_size=8, without_timestamps=False,
+                                         word_timestamps=True)
             for s in segs:
                 if s.text.strip():
-                    raw.append((s.start, s.end, s.text.strip()))
+                    a, b = _seg_times(s)
+                    raw.append((a, b, s.text.strip()))
                 progress(min(s.end / vdur, 1.0))
             return raw, info
         except Exception as ex:
             log(f"\n(batch mode မရလို့ ပုံမှန်နည်း သုံးမယ်: {str(ex)[:80]})")
             raw = []
     segs, info = wm.transcribe(audio, language=lang, vad_filter=True, beam_size=1,
-                               temperature=0.0, condition_on_previous_text=False)
+                               temperature=0.0, condition_on_previous_text=False,
+                               word_timestamps=True)
     for s in segs:
         if s.text.strip():
-            raw.append((s.start, s.end, s.text.strip()))
+            a, b = _seg_times(s)
+            raw.append((a, b, s.text.strip()))
         progress(min(s.end / vdur, 1.0))
     return raw, info
 
@@ -1456,8 +1468,13 @@ def build_prompt_chunks(units, lang="my", size=CHUNK):
     for k in range(total):
         lo, hi = k * size, min((k + 1) * size, len(units))
         lines = "\n".join(f"[{i}] {units[i]['src']}" for i in range(lo, hi))
+        ending_rule = ("This is the FINAL part: make the last numbered line of the complete recap "
+                       "end naturally with တယ်။ Earlier lines should flow onward with varied natural "
+                       "Burmese connectors, not habitual တယ်။ endings. " if k == total - 1 else
+                       "This is NOT the final part: do not create a concluding ending; let the narration "
+                       "flow onward with varied natural Burmese connectors, not habitual တယ်။ endings. ")
         note = (f"(PART {k + 1} of {total} of the same episode. Only lines [{lo}] to [{hi - 1}]. "
-                f"Keep the SAME numbers. {conf['chunk_note']})\n\n")
+                f"Keep the SAME numbers. {ending_rule}{conf['chunk_note']})\n\n")
         text = head + note + lines
         if k == total - 1:
             text += "\n\n" + _HASHTAG_INSTRUCTION
@@ -1465,41 +1482,38 @@ def build_prompt_chunks(units, lang="my", size=CHUNK):
     return out
 
 _SUBTITLE_MY_PROMPT = (
-    "You are a native Myanmar Burmese dialogue writer and subtitle adapter. Read ALL the numbered "
-    "source lines first and understand the complete conversation, including who is speaking, who is "
-    "being challenged, whether a line is a question, answer, interruption, joke, insult, agreement "
-    "or explanation. Then rewrite each line as the way real Burmese people would naturally say it "
-    "in an actual interview or conversation. This is NOT a literal translation exercise and NOT a "
-    "formal written translation. Do not translate word by word. First understand the meaning, tone "
-    "and speaker relationship, then say the same thing in fluent everyday spoken Burmese.\n\n"
-    "NATURAL SPOKEN BURMESE: use relaxed Myanmar Unicode that sounds good when read aloud. Use "
-    "normal conversational particles and endings when they fit the speaker and situation, such as "
-    "တော့၊ လေ၊ ပေါ့၊ ပါ၊ တယ်၊ ပါတယ်၊ ပါဘူး၊ ဟုတ်တယ်၊ အင်း၊ ဒါဆို၊ ခင်ဗျား and ကျွန်တော်. Do not "
-    "force every line to end with ပါတယ်။, တယ်။ or ပါဘူး။. Let questions sound like real questions, "
-    "answers sound like answers, and interruptions or sharp replies remain sharp. Keep the natural "
-    "rhythm of spoken Burmese instead of making every line a complete textbook sentence. Use commas "
-    "and short pauses where a person would actually breathe.\n\n"
-    "CONVERSATION CONTEXT: connect the meaning across neighboring lines, but keep every numbered "
-    "line as its own subtitle. Preserve the back-and-forth speaker turns, implied subject, emphasis, "
-    "sarcasm, humour, disagreement and emotion. If the source repeats a phrase for emphasis, keep "
-    "the repetition naturally. Do not turn the conversation into narration or a movie recap. Do not "
-    "summarize, explain, beautify, soften or rewrite it as an essay.\n\n"
-    "AVOID ROBOTIC OR FORMAL WORDING: do not use stiff textbook endings or literary words such as "
-    "၏၊ သည်၊ ထို၊ ၎င်း၊ အဆိုပါ၊ ဖြစ်ပါသည်၊ ထို့ကြောင့် or အကြောင်းအရာပေါ်မူတည်၍ unless the "
-    "source genuinely requires them. Prefer the direct, easy wording people use in everyday speech. "
-    "Do not use unnatural word-for-word structures copied from English or Chinese. Do not make every "
-    "line polite if the speaker is angry, sarcastic or casual. Keep the original level of politeness "
-    "and attitude.\n\n"
-    "MEANING AND SAFETY: preserve the exact meaning, facts, names, numbers, relationships and "
-    "speaker intent. Do not add facts, explanations, hooks, opinions or commentary that are not in "
-    "the source. Do not remove important meaning. Rewrite idioms into the closest natural Burmese "
-    "expression rather than translating them literally. Use Myanmar Unicode only. Do not use "
-    "quotation marks, English or Chinese text unless it is a necessary name or term from the source.\n\n"
-    "SUBTITLE READABILITY: keep each subtitle concise and easy to read in one or two lines, but do "
-    "not shorten it so much that the meaning changes. Split a long thought naturally with pauses, "
-    "not in the middle of a name or phrase. Return exactly one output line for every input number, "
-    "in the same order and with the same numbers. Never skip, merge, reorder or invent a line. "
-    "Return only numbered subtitle lines and no headings or explanations.\n\n"
+    "# CRITICAL: TRANSLATION, NOT STORYTELLING\n"
+    "Your task is strictly subtitle translation, not movie recap writing, storytelling, summarizing, "
+    "or narration rewriting. Each [n] is subtitle line n: translate what that line says, in its own "
+    "words and tone. Dialogue stays dialogue and narration stays narration. Never retell the story, "
+    "explain it, or add anything that is not said. Follow only the instructions in this prompt for "
+    "this task.\n\n"
+    "You are a professional subtitle translator. Translate the source subtitles into Burmese, line "
+    "by line, for viewers reading them on a phone while the video plays. The source is automatic "
+    "speech recognition, so a word or name may be wrong; use the surrounding context to infer what "
+    "was clearly meant, without inventing details. Read all numbered lines supplied in this part "
+    "before translating and use their context to identify speakers, addressees, pronouns and the "
+    "appropriate level of politeness.\n\n"
+    "HOW TO WRITE: use natural spoken Burmese, the way people talk in Myanmar films and online "
+    "videos. Never translate word for word or use newspaper, novel or textbook style. Prefer spoken "
+    "forms: တယ် not သည်; မယ် not မည်; ရဲ့ not ၏; မှာ not ၌ or တွင်; နဲ့ not နှင့်; တွေ not များ; "
+    "ဒီ not ဤ; အဲ့ဒီ not ထို. Choose pronouns and politeness based on who is speaking to whom and "
+    "the surrounding lines. Keep people and place names consistent, written in Burmese letters when "
+    "they can be naturally represented in Burmese.\n\n"
+    "ORTHOGRAPHY: whenever the Burmese letter ဩ (U+1029) appears, put a space immediately after "
+    "it. For example, write အံ့ဩ သွားတယ် and ဩ ဂုတ်လ. Use the single letter ဩ (U+1029), not the "
+    "look-alike sequence U+101E U+103C; leave U+102A unchanged.\n\n"
+    "LINE RULES: translate every numbered input line and return it under the same number. Never "
+    "merge, split, skip, reorder or add numbers. A sentence may continue across two or three lines; "
+    "make the translations flow together while preserving what each individual line says under its "
+    "own number. Keep each subtitle short enough to read on screen, targeting no more than about "
+    "twelve Burmese syllables per second when duration information is provided; short and clear is "
+    "better than overlong. If a line contains only music or a non-linguistic sound with nothing "
+    "worth showing, output a hyphen for that line. Preserve meaning, tone, facts, names, numbers, "
+    "relationships and speaker intent. Do not add hooks, opinions, explanations or commentary.\n\n"
+    "OUTPUT: return only the numbered Burmese translations, one per input line, in order. Do not "
+    "include timestamps, original words, notes, headings, check codes or explanations. Do not add "
+    "a final marker.\n\n"
 )
 
 def build_subtitle_prompt_chunks(units, size=CHUNK):
@@ -1704,19 +1718,26 @@ def prepare_video(src, dst, target_h, crop=True):
 def render_final(src, audio, out, plan, total, s, subs, font_path, is_mm=True,
                  progress=None):
     cv2.setNumThreads(1)
-    cap = cv2.VideoCapture(src)
-    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    sfps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    stotal = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 10 ** 9
-    cap.release()
+    still = None
+    if os.path.splitext(src)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        with Image.open(src) as im:
+            still = np.ascontiguousarray(np.array(im.convert("RGB"))[:, :, ::-1])
+        src_h, src_w = still.shape[:2]
+        sfps, stotal = 30.0, 1
+    else:
+        cap = cv2.VideoCapture(src)
+        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        sfps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        stotal = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 10 ** 9
+        cap.release()
 
-    auto = detect_crop(src) if s.crop else None
-    # Ratio is intentionally fixed: always render a 9:16 vertical canvas.
-    target_aspect = ASPECTS["9:16"]
+    auto = detect_crop(src) if (s.crop and still is None) else None
+    asp = s.aspect if s.aspect in ("9:16", "16:9") else "9:16"
+    target_aspect = ASPECTS[asp]
     base_rect = resolve_crop(src_w, src_h, s, auto)
     render_rect = user_crop(base_rect, s)
-    W, H = out_size(render_rect, s.height, "9:16")
+    W, H = out_size(render_rect, s.height, asp)
     # rawvideo/yuv420p encoders require positive even dimensions. Keep the
     # invariant here even if a crop detector returns unusual dimensions.
     W = max(2, int(W) // 2 * 2)
@@ -1725,12 +1746,14 @@ def render_final(src, audio, out, plan, total, s, subs, font_path, is_mm=True,
     # Fit any source ratio inside 9:16 and fill the unused area with blur.
     blur_bg = bool(abs((rect[2] / max(1, rect[3])) / target_aspect - 1.0) > 0.08)
     interp = cv2.INTER_AREA if H < rect[3] else cv2.INTER_LINEAR
+    static_fr = (apply_view(still, rect, W, H, False, interp, blur_bg=blur_bg)
+                 if still is not None else None)
     mirror_every = float(s.mirror_every)
     legacy_flip = bool(s.flip)
     seg_len = mirror_every if mirror_every > 0 else 0.0
     fps_out = int(s.fps)
     nfr = max(1, int(round(total * fps_out)))
-    fs = max(16, int(W * s.sub_size / 100))
+    fs = max(16, int(_sub_base(W, H) * s.sub_size / 100))
     style = {"alpha": int(s.sub_alpha), "color": GOLD, "layout": "raqm",
              "box": bool(s.sub_box)}
     # Neon border intentionally disabled for output video.
@@ -1770,7 +1793,7 @@ def render_final(src, audio, out, plan, total, s, subs, font_path, is_mm=True,
         if abort.is_set():
             return
         j0, j1 = edges[pi], edges[pi + 1]
-        cap_ = cv2.VideoCapture(src)
+        cap_ = None if still is not None else cv2.VideoCapture(src)
         q = queue.Queue(maxsize=48)
         lstop = threading.Event()
 
@@ -1792,6 +1815,13 @@ def render_final(src, audio, out, plan, total, s, subs, font_path, is_mm=True,
             while ui < len(plan) - 1 and T0 >= plan[ui + 1][0]:
                 ui += 1
             try:
+                if static_fr is not None:
+                    for _j in range(j0, j1):
+                        if lstop.is_set() or abort.is_set():
+                            return
+                        if not put(static_fr.copy()):
+                            return
+                    return
                 for j in range(j0, j1):
                     if lstop.is_set() or abort.is_set():
                         return
@@ -1896,7 +1926,8 @@ def render_final(src, audio, out, plan, total, s, subs, font_path, is_mm=True,
             except queue.Empty:
                 pass
             th.join(timeout=5)
-            cap_.release()
+            if cap_ is not None:
+                cap_.release()
             try:
                 proc.stdin.close()
             except Exception:
@@ -2080,41 +2111,50 @@ def _preview_clip(src, clip_path, height, crop):
                     pass
     return clip_path
 
+_AUTO_CROP = {}
+
+
+def _auto_crop(src):
+    key = (src, os.path.getsize(src))
+    if key not in _AUTO_CROP:
+        _AUTO_CROP[key] = detect_crop(src)
+    return _AUTO_CROP[key]
+
+
 def _preview_frame_at(src, cache_dir, height, crop, t):
-    key = f"pv_clip_{os.path.getsize(src)}_{int(height)}_{int(bool(crop))}.mp4"
-    clip = _preview_clip(src, os.path.join(cache_dir, key), height, crop)
-    cap = cv2.VideoCapture(clip)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-    idx = max(0, min(int(round(float(t) * fps)), n - 1))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-    ok, fr = cap.read()
-    if not ok:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        fr = None
-        for _ in range(idx + 1):
-            ok2, f2 = cap.read()
-            if not ok2:
-                break
-            fr = f2
-    cap.release()
-    if fr is None:
+    cap = cv2.VideoCapture(src)
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        idx = max(0, min(int(round(float(t) * fps)), n - 1))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, fr = cap.read()
+    finally:
+        cap.release()
+    if not ok or fr is None:
         raise RuntimeError("preview frame မရပါ")
+    if crop:
+        c = _auto_crop(src)
+        h = fr.shape[0]
+        if c and c[1] < h * 0.95 and c[0] > 0 and c[1] > 0:
+            cw, ch, cx, cy = c
+            fr = fr[cy:cy + ch, cx:cx + cw]
     return fr
 
 def make_preview_frame(src, out_png, s, text, font_path, is_mm=True, t=0.0,
                        show_part_label=True):
     cache_dir = os.path.dirname(os.path.abspath(out_png))
-    t = max(0.0, min(float(t), PREVIEW_SECS))
+    t = max(0.0, min(float(t), max(0.0, probe_duration(src) - 0.1)))
     base = _preview_frame_at(src, cache_dir, s.height or 720, s.crop, t)
     src_h, src_w = base.shape[:2]
     mirror = s.mirror_phase(t)
     rect = user_crop((0, 0, src_w, src_h), s)
-    target_aspect = ASPECTS["9:16"]
-    W, H = out_size(rect, s.height, "9:16")
+    asp = s.aspect if s.aspect in ("9:16", "16:9") else "9:16"
+    target_aspect = ASPECTS[asp]
+    W, H = out_size(rect, s.height, asp)
     # Preview should use the same 9:16 fit layout as the final render:
     # keep the source fully visible and fill the upper/lower empty area with blur.
-    blur_bg = bool(abs((rect[2] / max(1, rect[3])) / target_aspect - 1.0) > 0.02)
+    blur_bg = bool(abs((rect[2] / max(1, rect[3])) / target_aspect - 1.0) > 0.08)
     fr = apply_view(base, rect, W, H, mirror, blur_bg=blur_bg)
     fr = zoom_flip(fr, s.zoom, False)
     # Preview marker: match the final Part-N label style exactly:
@@ -2136,11 +2176,11 @@ def make_preview_frame(src, out_png, s, text, font_path, is_mm=True, t=0.0,
     if font_path and s.sub:
         preview_text = text or "စာတန်းထိုး နမူနာ စာသား ဖြစ်ပါတယ်။"
         ov = build_overlay(preview_text, W, H, font_path,
-                           max(16, int(W * s.sub_size / 100)),
+                           max(16, int(_sub_base(W, H) * s.sub_size / 100)),
                            s.sub_pos, alpha=int(s.sub_alpha), color=GOLD,
                            is_mm=is_mm, box=bool(s.sub_box))
         if ov:
-            blend_overlay(fr, ov, (t / PREVIEW_SECS) if s.sub_sweep else None)
+            blend_overlay(fr, ov, ((t % 4.0) / 4.0) if s.sub_sweep else None)
     cv2.imwrite(out_png, fr)
     return out_png
 
@@ -2266,7 +2306,7 @@ def _synthesize(proj, my_list, s, progress, proxy):
     wd = proj.path
     n = len(my_list)
     voice = s.resolved_voice()
-    trim_filter = LANG_CONF[s.lang].get("trim", TRIM)
+    trim_filter = getattr(s, "trim_filter", LANG_CONF[s.lang].get("trim", TRIM))
     backend = "nara" if voice.startswith("nara:") else "edge"
     sig_base = f"{backend}|{voice}|{s.rate_str()}|noref|{trim_filter}"
 
@@ -2341,6 +2381,18 @@ def _concat_audio(wd, n):
 
 _AFMT = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
 
+def _bg_gain_db(path, target):
+    """Static gain that brings the separated background to `target` LUFS."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path,
+                        "-af", "ebur128", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    hits = re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)
+    level = float(hits[-1]) if hits else -70.0
+    if level <= -60.0:
+        log("⚠️ ဒီ video မှာ background အသံ မရှိသလောက်ပါပဲ")
+        return 0.0
+    return max(-20.0, min(20.0, target - level))
+
 def mix_audio(voice, wd, s, total):
     out = os.path.join(wd, "mix.wav")
     gain = f"loudnorm=I={s.loud_lufs:g}:TP=-1.5:LRA=11,volume={s.voice_db:g}dB"
@@ -2352,18 +2404,32 @@ def mix_audio(voice, wd, s, total):
         sh(["ffmpeg", "-y", "-i", voice, "-filter_complex", fc, "-map", "[o]",
             "-t", f"{total:.3f}", "-ar", "44100", "-c:a", "pcm_s16le", out])
         return out
-    bg = f"[1:a]{_AFMT},volume={s.bgm_vol:g},atrim=0:{total:.3f}[bg]"
+    if s.bg_original:
+        # Level the source background under the narration, and duck it only lightly.
+        gain_db = _bg_gain_db(bgm, s.loud_lufs - 10.0)
+        vol = f"volume={gain_db:.2f}dB,volume={s.bg_vol:g}"
+        duck_opts = "threshold=0.1:ratio=2:attack=30:release=400"
+    else:
+        vol = f"volume={s.bgm_vol:g}"
+        duck_opts = "threshold=0.02:ratio=10:attack=30:release=600"
+    bg = f"[1:a]{_AFMT},{vol},atrim=0:{total:.3f}[bg]"
+
+    # Normalize the voice in its own pass. Running loudnorm in the same graph as
+    # sidechaincompress drops its look-ahead buffer (the last ~3 s of narration).
+    voice_norm = os.path.join(wd, "voice_norm.wav")
+    sh(["ffmpeg", "-y", "-i", voice, "-af", f"{_AFMT},{gain},aresample=44100",
+        "-ar", "44100", "-c:a", "pcm_s16le", voice_norm])
 
     def graph(mix_opts, tail):
         if s.duck:
-            return (f"[0:a]{_AFMT},{gain},asplit=2[v][sc];{bg};"
-                    f"[bg][sc]sidechaincompress=threshold=0.02:ratio=10:attack=30:release=600[d];"
+            return (f"[0:a]{_AFMT},asplit=2[v][sc];{bg};"
+                    f"[bg][sc]sidechaincompress={duck_opts}[d];"
                     f"[v][d]amix=inputs=2:duration=first:dropout_transition=0{mix_opts}{tail}[o]")
-        return (f"[0:a]{_AFMT},{gain}[v];{bg};"
+        return (f"[0:a]{_AFMT}[v];{bg};"
                 f"[v][bg]amix=inputs=2:duration=first:dropout_transition=0{mix_opts}{tail}[o]")
 
     def run(fc):
-        sh(["ffmpeg", "-y", "-i", voice, "-stream_loop", "-1", "-i", bgm,
+        sh(["ffmpeg", "-y", "-i", voice_norm, "-stream_loop", "-1", "-i", bgm,
             "-filter_complex", fc, "-map", "[o]", "-t", f"{total:.3f}",
             "-ar", "44100", "-c:a", "pcm_s16le", out])
 
@@ -2400,12 +2466,13 @@ def _build_subs(my_list, durs, lang):
         t0 += durs[i]
     return subs
 
-def render_subtitles_original(proj, s, texts, progress=None, audio_path=None):
-    """Burn translated subtitles onto the original video using cached overlays and parallel chunks."""
+def render_subtitles_original(proj, s, texts, progress=None, audio_path=None, cue_timings=None):
+    """Burn translated subtitles onto the original video (parallel, cached overlays)."""
     import bisect
     progress = progress or Progress()
     src = proj.video
-    out = os.path.join(proj.path, "subtitle_voice.mp4" if audio_path else "subtitle_only.mp4")
+    out = os.path.join(proj.path, "subtitle_voice.mp4" if audio_path
+                       else "subtitle_only.mp4")
     cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise RuntimeError("မူရင်း video ကို ဖွင့်မရပါ")
@@ -2419,26 +2486,30 @@ def render_subtitles_original(proj, s, texts, progress=None, audio_path=None):
         raise RuntimeError("မြန်မာစာတန်းအတွက် font မတွေ့ပါ")
 
     segs = []
-    for u, text in zip(proj.units, texts):
+    for i, (u, text) in enumerate(zip(proj.units, texts)):
         pieces = split_for_sub(text, mc=26, lang=s.lang) or [text]
-        total = sum(len(x) for x in pieces) or 1
-        cur = float(u["start"])
-        dur = max(0.05, float(u["end"]) - cur)
+        tot = sum(len(x) for x in pieces) or 1
+        if cue_timings and i < len(cue_timings) and cue_timings[i] is not None:
+            cur, cue_end = cue_timings[i]
+            cur = float(cur)
+            dur = max(0.05, float(cue_end) - cur)
+        else:
+            cur = float(u["start"]) + SUBTITLE_START_DELAY
+            cue_end = float(u["end"]) - SUBTITLE_END_TRIM
+            dur = max(0.3, cue_end - cur)
         for piece in pieces:
-            part_dur = dur * len(piece) / total
-            segs.append((cur, cur + part_dur, piece))
-            cur += part_dur
+            d = dur * len(piece) / tot
+            segs.append((cur, cur + d, piece))
+            cur += d
     segs.sort(key=lambda x: x[0])
     starts = [x[0] for x in segs]
+
     fs = max(16, int(W * s.sub_size / 100))
     is_mm = LANG_CONF[s.lang]["is_mm"]
 
     cpu = os.cpu_count() or 2
-    try:
-        requested_workers = int(os.environ.get("SUB_WORKERS", min(cpu, 4)))
-    except ValueError:
-        requested_workers = min(cpu, 4)
-    nw = max(1, min(requested_workers, total_frames // 150 or 1))
+    nw = int(os.environ.get("SUB_WORKERS", min(cpu, 4)))
+    nw = max(1, min(nw, total_frames // 150 or 1))
     edges = [int(round(total_frames * i / nw)) for i in range(nw + 1)]
     per_threads = max(1, cpu // nw)
     tag = uuid.uuid4().hex[:6]
@@ -2453,39 +2524,39 @@ def render_subtitles_original(proj, s, texts, progress=None, audio_path=None):
             raise RuntimeError(f"source video မဖွင့်နိုင်ပါ (chunk {pi})")
         if j0 > 0:
             c.set(cv2.CAP_PROP_POS_FRAMES, j0)
-        log_path = parts[pi] + ".log"
-        log_fh = open(log_path, "wb")
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo",
-               "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", f"{fps:.6f}",
-               "-i", "-", "-an", "-c:v", "libx264", "-preset", "ultrafast",
-               "-crf", "20", "-pix_fmt", "yuv420p", "-threads", str(per_threads),
-               parts[pi]]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                stderr=log_fh)
-        last, current_k, overlay = None, -1, None
+        log_fh = open(parts[pi] + ".log", "wb")
+        cmd = ["ffmpeg", "-y", "-loglevel", "error",
+               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
+               "-r", f"{fps:.6f}", "-i", "-", "-an",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+               "-pix_fmt", "yuv420p", "-threads", str(per_threads), parts[pi]]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=log_fh)
+        last, cur_k, cur_ov = None, -1, None
         try:
             for j in range(j0, j1):
                 if abort.is_set():
                     return
-                ok, frame = c.read()
-                if not ok:
+                ok, fr = c.read()
+                if ok:
+                    if fr.shape[0] != H or fr.shape[1] != W:
+                        fr = np.ascontiguousarray(fr[:H, :W])
+                else:
                     if last is None:
                         raise RuntimeError(f"frame မဖတ်နိုင်ပါ (chunk {pi})")
-                    frame = last
-                elif frame.shape[0] != H or frame.shape[1] != W:
-                    frame = np.ascontiguousarray(frame[:H, :W])
+                    fr = last
                 t = j / fps
                 k = bisect.bisect_right(starts, t) - 1
                 if k >= 0 and t < segs[k][1] and segs[k][2].strip():
-                    if k != current_k:
-                        overlay = build_overlay(segs[k][2], W, H, font, fs, s.sub_pos,
-                                                alpha=int(s.sub_alpha), color=GOLD,
-                                                is_mm=is_mm, box=bool(s.sub_box))
-                        current_k = k
-                    if overlay:
-                        blend_overlay(frame, overlay, None)
-                proc.stdin.write(frame.data)
-                last = frame
+                    if k != cur_k:
+                        cur_ov = build_overlay(segs[k][2], W, H, font, fs, s.sub_pos,
+                                               alpha=int(s.sub_alpha), color=GOLD,
+                                               is_mm=is_mm, box=bool(s.sub_box))
+                        cur_k = k
+                    if cur_ov:
+                        blend_overlay(fr, cur_ov, None)
+                proc.stdin.write(fr.data)
+                last = fr
                 counts[pi] += 1
         except BrokenPipeError:
             pass
@@ -2501,48 +2572,51 @@ def render_subtitles_original(proj, s, texts, progress=None, audio_path=None):
             proc.wait()
             log_fh.close()
         if proc.returncode != 0:
-            with open(log_path, "rb") as fh:
-                tail = fh.read()[-1200:].decode("utf-8", "ignore")
+            with open(parts[pi] + ".log", "rb") as f:
+                tail = f.read()[-1200:].decode("utf-8", "ignore")
             abort.set()
             raise RuntimeError(f"subtitle chunk {pi} fail\n{tail}")
 
-    list_path = os.path.join(proj.path, f"_subparts{tag}.txt")
+    lst = os.path.join(proj.path, f"_subparts{tag}.txt")
     try:
         with ThreadPoolExecutor(max_workers=nw) as pool:
-            futures = [pool.submit(worker, i) for i in range(nw)]
-            while not all(f.done() for f in futures):
+            futs = [pool.submit(worker, i) for i in range(nw)]
+            while not all(f.done() for f in futs):
                 time.sleep(0.25)
                 progress(min(sum(counts) / total_frames, 0.95) * 0.95,
                          f"မြန်မာစာတန်းထိုးနေတယ် {sum(counts)}/{total_frames}")
-            for future in futures:
-                future.result()
+            for f in futs:
+                f.result()
         progress(0.96, "Video + အသံ ပေါင်းနေတယ်")
-        with open(list_path, "w", encoding="utf-8") as fh:
-            for part in parts:
-                fh.write(f"file '{part}'\n")
+        with open(lst, "w") as fh:
+            for p_ in parts:
+                fh.write(f"file '{p_}'\n")
         if audio_path and os.path.isfile(audio_path):
             cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                   "-i", list_path, "-i", audio_path, "-map", "0:v:0", "-map", "1:a:0",
+                   "-i", lst, "-i", audio_path, "-map", "0:v:0", "-map", "1:a:0",
                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
-                   "-ac", "2", "-t", f"{proj.data['vdur']:.3f}", "-movflags", "+faststart", out]
+                   "-ac", "2", "-t", f"{proj.data['vdur']:.3f}",
+                   "-movflags", "+faststart", out]
         else:
             cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                   "-i", list_path, "-i", src, "-map", "0:v:0", "-map", "1:a:0?",
+                   "-i", lst, "-i", src, "-map", "0:v:0", "-map", "1:a:0?",
                    "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest",
                    "-movflags", "+faststart", out]
         sh(cmd)
     finally:
-        for path in parts + [list_path]:
-            for target in (path, path + ".log"):
-                if os.path.exists(target):
+        for p_ in parts + [lst]:
+            for f_ in (p_, p_ + ".log"):
+                if os.path.exists(f_):
                     try:
-                        os.remove(target)
+                        os.remove(f_)
                     except OSError:
                         pass
-    progress(1.0, "မြန်မာစာတန်းပြီးပြီ" if not audio_path else "မြန်မာစာတန်း + အသံပြီးပြီ")
+    progress(1.0, "မြန်မာစာတန်းပြီးပြီ" if not audio_path
+             else "မြန်မာစာတန်း + အသံပြီးပြီ")
     return {"final": out, "new_dur": proj.data["vdur"], "old_dur": proj.data["vdur"],
             "timings": {"subtitle_only": not bool(audio_path),
                         "subtitle_voice": bool(audio_path)}}
+
 
 def render_subtitles_voice_original(proj, s, texts, proxy=None, progress=None):
     """Keep original visuals, burn Burmese subtitles, and replace audio with timed TTS."""
@@ -2558,6 +2632,7 @@ def render_subtitles_voice_original(proj, s, texts, proxy=None, progress=None):
     sr = 44100
     cursor = 0
     placed = []
+    cue_timings = [None] * len(proj.units)
     for i, u in enumerate(proj.units):
         wav = os.path.join(proj.path, f"a{i:04d}.wav")
         if not os.path.isfile(wav):
@@ -2569,6 +2644,7 @@ def render_subtitles_voice_original(proj, s, texts, proxy=None, progress=None):
             continue
         pos = max(int(float(u["start"]) * sr), cursor)
         placed.append((pos, data))
+        cue_timings[i] = (pos / sr, (pos + data.size) / sr)
         cursor = pos + data.size
     if not placed:
         s.lang = old_lang
@@ -2589,9 +2665,118 @@ def render_subtitles_voice_original(proj, s, texts, proxy=None, progress=None):
     progress(0.58, "မြန်မာအသံနဲ့ စာတန်းပေါင်းနေတယ်...")
     result = render_subtitles_original(proj, s, my_list,
                                        progress=progress.sub(0.58, 1.0),
-                                       audio_path=voice_audio)
+                                       audio_path=voice_audio,
+                                       cue_timings=cue_timings)
     s.lang = old_lang
     return result
+
+def run_revenge(pdir, media, script, s, proxy=None, progress=None):
+    """Render an image/video with an English script, Edge TTS, and subtitles."""
+    progress = progress or Progress()
+    os.makedirs(pdir, exist_ok=True)
+    s.lang = "en"
+    s.trim_filter = "anull"  # Preserve pauses in Revenge Eng; do not remove silence.
+    s.crop, s.flip, s.mirror_every = False, False, -1.0
+    s.zoom, s.punch, s.neon = 1.0, False, False
+
+    # Split the script into readable units for speech synthesis.
+    t = script.replace("\r", "\n")
+    for a, b in (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'),
+                 ("\u2014", ", "), ("\u2013", "-"), ("\u2026", "..."),
+                 (";", ","), (":", ",")):
+        t = t.replace(a, b)
+    t = re.sub(r"\s+", " ", t).strip()
+    sents = [clean_text(x, "en") for x in re.split(LANG_CONF["en"]["sentence_end"], t)]
+    sents = [x for x in sents if x]
+    units, buf = [], ""
+    for x in sents:
+        buf = (buf + " " + x).strip()
+        if len(buf) >= 40:
+            units.append(buf)
+            buf = ""
+    if buf:
+        if units:
+            units[-1] += " " + buf
+        else:
+            units.append(buf)
+    if not units:
+        raise RuntimeError("No readable English text found in the script")
+
+    proj = Project.create(pdir)
+    durs = _synthesize(proj, units, s, progress.sub(0.0, 0.3), proxy)
+    allwav = _concat_audio(pdir, len(units))
+    total = float(sum(durs))
+    mixed = mix_audio(allwav, pdir, s, total)
+
+    ext = os.path.splitext(media)[1].lower()
+    is_img = ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+    base = os.path.join(pdir, "rev_src.mp4")
+    if is_img:
+        base = media
+    else:
+        vf = ("scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:"
+              "force_divisible_by=2")
+        sh(["ffmpeg", "-y", "-stream_loop", "-1", "-i", media, "-t", f"{total:.3f}",
+            "-vf", vf, "-r", str(int(s.fps)), "-an", "-c:v", "libx264",
+            "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", base])
+
+    font = find_font("en", s.font) if s.sub else ""
+    if s.sub and not font:
+        raise RuntimeError("English font not found (install DejaVuSans / Liberation)")
+    subs = _build_subs(units, durs, "en") if (s.sub and font) else []
+    plan = [(0.0, total, 0.0, 1.0)]
+    out = os.path.join(pdir, f"revenge_{int(time.time())}.mp4")
+    render_final(base, mixed, out, plan, total, s, subs, font, is_mm=False,
+                 progress=progress.sub(0.3, 1.0))
+    return {"final": out, "dur": total, "lines": len(units)}
+
+
+def separate_background(proj):
+    """Use Demucs to separate the source video's non-vocal audio track."""
+    out = os.path.join(proj.path, "bg_novocals.wav")
+    if os.path.isfile(out) and os.path.getsize(out) > 10000:
+        return out
+    src_wav = os.path.join(proj.path, "orig_stereo.wav")
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", proj.video, "-vn",
+        "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", src_wav])
+    dm_out = os.path.join(proj.path, "_demucs")
+    cmd = [sys.executable, "-m", "demucs", "--two-stems=vocals",
+           "-n", "htdemucs", "-o", dm_out, src_wav]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        detail = r.stderr[-800:] or r.stdout[-800:]
+        raise RuntimeError("Demucs မအောင်မြင်ပါ။ demucs ကို install လုပ်ထားကြောင်း စစ်ပါ။\n" + detail)
+    hits = glob.glob(os.path.join(dm_out, "**", "no_vocals.wav"), recursive=True)
+    if not hits:
+        raise RuntimeError("Demucs output ထဲမှာ no_vocals.wav မတွေ့ပါ")
+    shutil.copy2(hits[0], out)
+    shutil.rmtree(dm_out, ignore_errors=True)
+    return out
+
+
+def build_synced_bg(bg, plan, total, wd):
+    """Trim and time-stretch background segments to match smart-sync video plan."""
+    if not plan:
+        raise RuntimeError("Background sync အတွက် render plan မရှိပါ")
+    chains, labels = [], []
+    for i, (_cum, duration, start, speed) in enumerate(plan):
+        speed = max(0.5, min(2.0, float(speed)))
+        src_len = duration * speed
+        chains.append(
+            f"[0:a]atrim=start={start:.3f}:end={start + src_len:.3f},asetpts=PTS-STARTPTS,"
+            f"atempo={speed:.4f},apad=whole_dur={duration:.3f},atrim=0:{duration:.3f},"
+            f"asetpts=PTS-STARTPTS[s{i}]")
+        labels.append(f"[s{i}]")
+    graph = ";".join(chains) + ";" + "".join(labels) + f"concat=n={len(plan)}:v=0:a=1[o]"
+    script = os.path.join(wd, "bg_graph.txt")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(graph)
+    out = os.path.join(wd, "bg_synced.wav")
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", bg,
+        "-filter_complex_script", script, "-map", "[o]", "-t", f"{total:.3f}",
+        "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", out])
+    return out
+
 
 def run_render(proj, s, proxy=None, progress=None):
     progress = progress or Progress()
@@ -2623,7 +2808,12 @@ def run_render(proj, s, proxy=None, progress=None):
     plan, total = _build_plan(units, durs, vdur, s.max_speed)
     subs = _build_subs(my_list, durs, lang) if (s.sub and font) else []
     t_a = time.time()
-    mixed = mix_audio(allwav, proj.path, s, total)
+    mix_s = s
+    if s.bg_original:
+        bg = separate_background(proj)
+        # Use a copy so the temporary track is not saved into the project settings.
+        mix_s = replace(s, bgm=build_synced_bg(bg, plan, total, proj.path))
+    mixed = mix_audio(allwav, proj.path, mix_s, total)
     T["audio mix"] = time.time() - t_a
     t_a = time.time()
     render_final(proj.video, mixed, proj.final, plan, total, s, subs, font,
@@ -2710,6 +2900,7 @@ def settings_for(proj, args):
     s.punch_hold = max(0.1, min(float(s.punch_hold), s.punch_every - 0.5))
     s.punch_zoom = max(1.02, min(1.4, float(s.punch_zoom)))
     s.bgm_vol = max(0.0, min(1.0, float(s.bgm_vol)))
+    s.bg_vol = max(0.0, min(2.0, float(s.bg_vol)))
     s.split_min = max(0.0, float(s.split_min))
     if s.voice:
         valid = [v for v, _ in LANG_CONF[s.lang]["edge_voices"]]
@@ -2986,17 +3177,86 @@ def launch_ui():
     dark_head = """
 <script>
 (function () {
-  function forceDark() {
-    var r = document.documentElement;
-    if (!r.classList.contains('dark')) r.classList.add('dark');
-    if (document.body && !document.body.classList.contains('dark')) document.body.classList.add('dark');
+  const editorId = "recap-video-upload";
+  let currentVideo = null, layer = null, resizeObserver = null;
+  const ids = {l:"crop-left", r:"crop-right", t:"crop-top", b:"crop-bottom", sub:"subtitle-position", size:"subtitle-size", enabled:"subtitle-enabled", blur:"subtitle-blur-box"};
+  function control(id) { return document.querySelector("#" + id + " input"); }
+  function read(id) { const e=control(id); return e ? (Number(e.value)||0) : 0; }
+  function write(id,v) {
+    const e=control(id); if(!e) return;
+    const lo=Number(e.min)||0, hi=Number(e.max)||100;
+    e.value=String(Math.max(lo,Math.min(hi,v)));
+    e.dispatchEvent(new Event("input",{bubbles:true}));
+    e.dispatchEvent(new Event("change",{bubbles:true}));
   }
-  forceDark();
-  new MutationObserver(forceDark).observe(document.documentElement, {attributes: true, attributeFilter: ['class']});
-  document.addEventListener('DOMContentLoaded', function () {
-    forceDark();
-    new MutationObserver(forceDark).observe(document.body, {attributes: true, attributeFilter: ['class']});
-  });
+  function align() {
+    if(!currentVideo || !layer || !currentVideo.isConnected) return;
+    const r=currentVideo.getBoundingClientRect();
+    if(r.width<10 || r.height<10) { layer.style.display="none"; return; }
+    layer.style.display="block"; layer.style.left=r.left+"px"; layer.style.top=r.top+"px";
+    layer.style.width=r.width+"px"; layer.style.height=r.height+"px";
+    draw();
+  }
+  function boxWidth() { return layer ? layer.getBoundingClientRect().width : 0; }
+  function draw() {
+    if(!layer) return;
+    const l=read(ids.l), r=read(ids.r), t=read(ids.t), b=read(ids.b);
+    const crop=layer.querySelector(".recap-crop-frame");
+    crop.style.left=l+"%"; crop.style.right=r+"%"; crop.style.top=t+"%"; crop.style.bottom=b+"%";
+    layer.querySelector(".top").style.height=t+"%";
+    layer.querySelector(".bottom").style.height=b+"%";
+    layer.querySelector(".left").style.cssText=`left:0;top:${t}%;bottom:${b}%;width:${l}%`;
+    layer.querySelector(".right").style.cssText=`right:0;top:${t}%;bottom:${b}%;width:${r}%`;
+    const sample=layer.querySelector(".recap-subtitle-sample");
+    sample.style.top=read(ids.sub)+"%";
+    sample.style.fontSize=`${Math.max(12,Math.min(52,boxWidth()*read(ids.size)/100))}px`;
+    const enabled=document.querySelector("#"+ids.enabled+" input[type=checkbox]");
+    sample.style.display=enabled && !enabled.checked ? "none" : "block";
+    const blur=document.querySelector("#"+ids.blur+" input[type=checkbox]");
+    sample.style.background=blur && !blur.checked ? "transparent" : "rgba(0,0,0,.55)";
+  }
+  function bindVideo() {
+    const host=document.getElementById(editorId);
+    const video=host && host.querySelector("video");
+    if(!video) { if(layer) layer.style.display="none"; return; }
+    if(currentVideo!==video) {
+      currentVideo=video;
+      if(layer) layer.remove();
+      layer=document.createElement("div"); layer.className="recap-edit-layer";
+      layer.innerHTML='<div class="recap-crop-shade top"></div><div class="recap-crop-shade bottom"></div><div class="recap-crop-shade left"></div><div class="recap-crop-shade right"></div><div class="recap-crop-frame"><button type="button" data-edge="l" aria-label="Crop left"></button><button type="button" data-edge="r" aria-label="Crop right"></button><button type="button" data-edge="t" aria-label="Crop top"></button><button type="button" data-edge="b" aria-label="Crop bottom"></button></div><div class="recap-subtitle-sample" title="Video дээр чирж subtitle-ийн байрлалыг өөрчилнө">မင်္ဂလာပါ၊ စာတန်းထိုး နမူနာ ဖြစ်ပါတယ်။</div>';
+      document.body.appendChild(layer);
+      let drag=null;
+      layer.addEventListener("pointerdown",e=>{
+        const edge=e.target.dataset.edge;
+        if(e.target.closest(".recap-subtitle-sample")) drag="sub";
+        else if(edge) drag=edge; else return;
+        e.preventDefault(); e.stopPropagation(); e.target.setPointerCapture(e.pointerId);
+      });
+      layer.addEventListener("pointermove",e=>{
+        if(!drag) return;
+        const q=layer.getBoundingClientRect();
+        const x=Math.max(0,Math.min(100,(e.clientX-q.left)*100/q.width));
+        const y=Math.max(0,Math.min(100,(e.clientY-q.top)*100/q.height));
+        if(drag==="sub") write(ids.sub,Math.round(y));
+        else if(drag==="l") write(ids.l,Math.min(40,x));
+        else if(drag==="r") write(ids.r,Math.min(40,100-x));
+        else if(drag==="t") write(ids.t,Math.min(40,y));
+        else if(drag==="b") write(ids.b,Math.min(40,100-y));
+        draw();
+      });
+      ["pointerup","pointercancel","lostpointercapture"].forEach(n=>layer.addEventListener(n,()=>drag=null));
+      if(resizeObserver) resizeObserver.disconnect();
+      resizeObserver=new ResizeObserver(align); resizeObserver.observe(video);
+    }
+    align();
+  }
+  document.addEventListener("input",e=>{if(Object.values(ids).some(id=>document.querySelector("#"+id)?.contains(e.target))) draw();},true);
+  document.addEventListener("change",e=>{if(Object.values(ids).some(id=>document.querySelector("#"+id)?.contains(e.target))) draw();},true);
+  window.addEventListener("resize",align); window.addEventListener("scroll",align,true);
+  const mo=new MutationObserver(bindVideo);
+  function start(){ if(document.body) mo.observe(document.body,{childList:true,subtree:true}); bindVideo(); }
+  if(document.readyState==="loading") document.addEventListener("DOMContentLoaded",start,{once:true}); else start();
+  setInterval(bindVideo,700);
 })();
 </script>
 """
@@ -3005,7 +3265,15 @@ def launch_ui():
         "theme": gr.themes.Base(primary_hue="indigo", secondary_hue="purple", neutral_hue="slate"),
         "css": ":root, html, body, gradio-app { color-scheme: dark; }"
                " body, gradio-app, .gradio-container { background: #0b0f19 !important; }"
-               " footer {display:none !important;}",
+               " footer {display:none !important;}"
+               " #crop-left, #crop-right, #crop-top, #crop-bottom {display:none !important;}"
+               " .recap-edit-layer { position:fixed; z-index:99999; pointer-events:none; overflow:hidden; }"
+               " .recap-crop-shade { position:absolute; background:rgba(5,10,20,.38); pointer-events:none; }"
+               " .recap-crop-frame { position:absolute; border:2px solid #30d9ff; box-shadow:0 0 0 1px #061018; pointer-events:none; }"
+               " .recap-crop-frame button { position:absolute; display:block; width:20px;height:20px;padding:0;border-radius:50%; border:2px solid #061018;background:#30d9ff;pointer-events:auto;touch-action:none; }"
+               " .recap-crop-frame button[data-edge=l] { left:-11px;top:50%;cursor:ew-resize; } .recap-crop-frame button[data-edge=r] { right:-11px;top:50%;cursor:ew-resize; }"
+               " .recap-crop-frame button[data-edge=t] { top:-11px;left:50%;cursor:ns-resize; } .recap-crop-frame button[data-edge=b] { bottom:-11px;left:50%;cursor:ns-resize; }"
+               " .recap-subtitle-sample { position:absolute;left:50%;transform:translate(-50%,-50%);color:#ffd43b;font-weight:800;font-size:clamp(15px,2.4vw,30px);line-height:1.25;text-shadow:0 2px 4px #000,2px 0 #000,-2px 0 #000,0 -2px #000;background:rgba(0,0,0,.55);border-radius:8px;padding:5px 12px;white-space:normal;text-align:center;max-width:88%;width:max-content;pointer-events:auto;touch-action:none;cursor:ns-resize;user-select:none;}",
         "js": "() => { document.documentElement.classList.add('dark'); document.body.classList.add('dark'); }",
         "head": dark_head,
     }
@@ -3100,22 +3368,25 @@ def launch_ui():
     def poll_fetch(jid, *pv):
         st = FETCH.get(jid) if jid else None
         if st is None:
-            return gr.skip(), gr.skip(), gr.skip(), gr.Timer(active=False)
+            return gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.Timer(active=False), gr.skip()
         elapsed = time.time() - st["t0"]
         if not st["done"]:
             if st["f"] >= 1.0:
                 msg = "🔄 MP4 ပြင်ဆင်နေတယ်"
             else:
                 msg = f"⬇️ {st['label']} {int(st['f'] * 100)}%"
-            return gr.skip(), f"{msg} · {elapsed:.0f}s", gr.skip(), gr.skip()
+            return gr.skip(), f"{msg} · {elapsed:.0f}s", gr.skip(), gr.skip(), gr.skip(), gr.skip()
         FETCH.pop(jid, None)
         if st["err"] is not None:
-            return "", f"❌ {str(st['err'])[:500]}", gr.skip(), gr.Timer(active=False)
+            return "", f"❌ {str(st['err'])[:500]}", gr.skip(), gr.skip(), gr.Timer(active=False), gr.skip()
         pdir, proj = st["res"]
         mb = os.path.getsize(proj.video) / 1e6
+        dur = probe_duration(proj.video)
+        pv = list(pv)
+        pv[14] = 0.0
         img = _preview(pdir, *pv, False)
-        return (pdir, f"✅ Video ရပြီ ({mb:.1f} MB) · အောက်က Preview မှာ ချိန်ပြီး 1️⃣ နှိပ်ပါ",
-                img, gr.Timer(active=False))
+        return (pdir, f"✅ Video ရပြီ ({mb:.1f} MB · {fmt_t(dur)}) · Video ပေါ်မှာ စာတန်းနဲ့ Crop ကိုတိုက်ရိုက်ချိန်ပါ",
+                img, 0.0, gr.Timer(active=False), proj.video)
 
     TRANS = {}
 
@@ -3124,7 +3395,7 @@ def launch_ui():
         source = _source(_path(upload) or url)
         if not source:
             raise gr.Error("Video link ထည့်ပါ၊ ဒါမှမဟုတ် Video ဖိုင် Upload လုပ်ပါ")
-        subtitle_mode = mode in ("မြန်မာစာတန်းသီးသန့်", "မြန်မာစာတန်းထိုး + အသံ")
+        subtitle_mode = mode == "မြန်မာစာတန်းသီးသန့်"
         code = "my" if subtitle_mode else LANGS[lang_name]
         jid = uuid.uuid4().hex[:8]
         st = {"f": 0.0, "label": "စတင်နေတယ်...", "res": None, "err": None,
@@ -3177,14 +3448,14 @@ def launch_ui():
                 chunks, {}, gr.Timer(active=False), gr.update(interactive=True))
 
     def step2(pdir, translated, parts, mode, lang_name, voice, rate, workers,
-              bgm_file, bgm_vol, voice_db, duck,
+              bg_original, bg_vol, bgm_file, bgm_vol, voice_db, duck,
               height, aspect, fps, preset, max_speed, crop, flip, zoom,
               sub, blur_box, sub_size, sub_pos, sweep, punch, part_labels,
               crop_l, crop_r, crop_t, crop_b,
               progress=gr.Progress()):
         if not pdir or not os.path.isdir(pdir):
             raise gr.Error("အဆင့် 1 ကို အရင်လုပ်ပါ")
-        subtitle_mode = mode in ("မြန်မာစာတန်းသီးသန့်", "မြန်မာစာတန်းထိုး + အသံ")
+        subtitle_mode = mode == "မြန်မာစာတန်းသီးသန့်"
         code = "my" if subtitle_mode else LANGS[lang_name]
         try:
             proj = Project.load(pdir)
@@ -3199,6 +3470,8 @@ def launch_ui():
             s.voice = voice if voice in voices_for(code) else ""
             s.rate, s.tts_workers = int(rate), int(workers)
             s.bgm, s.bgm_vol = _path(bgm_file), max(0.0, min(1.0, float(bgm_vol)))
+            s.bg_original = bool(bg_original)
+            s.bg_vol = max(0.0, min(2.0, float(bg_vol)))
             s.voice_db, s.duck = float(voice_db), bool(duck)
             s.height, s.aspect, s.fps, s.preset = int(height), str(aspect or "9:16"), int(fps), preset
             s.max_speed, s.crop, s.flip, s.zoom = float(max_speed), bool(crop), bool(flip), float(zoom)
@@ -3207,9 +3480,10 @@ def launch_ui():
             s.crf = 27
             # HIDDEN defaults
             s.mirror_every = 5.0        # 5s mirror
-            s.render_workers = 4        # 4 parallel
-            s.split = True
+            s.render_workers = 0        # auto
+            s.split = (str(aspect or "9:16") == "9:16")
             s.split_min = 1.03          # 1.03 min per part
+            part_labels = bool(part_labels) and s.split
 
             s.sub, s.sub_size, s.sub_pos = bool(sub), float(sub_size), int(sub_pos)
             s.sub_box = bool(blur_box)
@@ -3327,6 +3601,95 @@ def launch_ui():
         v = voices_for(code)
         return gr.update(choices=v, value=v[0]), gr.update(value=LANG_CONF[code]["rate"])
 
+    def revenge_run(media, script, lang_name, voice, rate, aspect, height, rev_sub,
+                    rev_blur_box, rev_sub_size, rev_sub_pos, rev_sweep,
+                    bgm_file, bgm_vol,
+                    progress=gr.Progress()):
+        mp = _path(media)
+        if not mp or not os.path.isfile(mp):
+            raise gr.Error("Upload an image or video file")
+        if not (script or "").strip():
+            raise gr.Error("Enter a TTS script")
+        try:
+            s = Settings(lang="en")
+            s.voice = voice if voice in voices_for("en") else ""
+            s.rate = int(rate)
+            s.render_workers = 0   # auto
+            s.bgm = _path(bgm_file) or ""
+            s.bgm_vol = max(0.0, min(1.0, float(bgm_vol)))
+            s.duck = True
+            s.height = int(height)
+            s.aspect = aspect if aspect in ("9:16", "16:9") else "9:16"
+            s.sub, s.sub_box = bool(rev_sub), bool(rev_blur_box)
+            s.sub_size = float(rev_sub_size)
+            s.sub_pos, s.sub_sweep = int(rev_sub_pos), bool(rev_sweep)
+            pdir = os.path.join(BASE, "rev_" + uuid.uuid4().hex[:8])
+            res = run_revenge(pdir, mp, script, s,
+                              os.environ.get("EDGE_TTS_PROXY") or None,
+                              Progress(0.0, 1.0, parent=_cb(progress)))
+        except gr.Error:
+            raise
+        except Exception as ex:
+            raise gr.Error(str(ex)[:600])
+        out = res["final"]
+        mb = os.path.getsize(out) / 1e6
+        return out, out, f"Done · {res['dur']:.1f}s · {res['lines']} lines · {mb:.1f} MB"
+
+    def revenge_preview(media, script, aspect, height, rev_sub, rev_blur_box,
+                        rev_sub_size, rev_sub_pos, rev_sweep, preview_time):
+        mp = _path(media)
+        if not mp or not os.path.isfile(mp):
+            return None
+        try:
+            ext = os.path.splitext(mp)[1].lower()
+            if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                with Image.open(mp) as im:
+                    base = cv2.cvtColor(np.array(im.convert("RGB")), cv2.COLOR_RGB2BGR)
+            else:
+                base = _preview_frame_at(mp, BASE, int(height or 720), False,
+                                         float(preview_time or 0.0))
+            s = Settings(lang="en")
+            s.height = int(height or 720)
+            s.aspect = aspect if aspect in ("9:16", "16:9") else "9:16"
+            s.crop, s.flip, s.mirror_every, s.zoom = False, False, -1.0, 1.0
+            s.sub, s.sub_box = bool(rev_sub), bool(rev_blur_box)
+            s.sub_size, s.sub_pos, s.sub_sweep = float(rev_sub_size), int(rev_sub_pos), bool(rev_sweep)
+            src_h, src_w = base.shape[:2]
+            rect = user_crop((0, 0, src_w, src_h), s)
+            W, H = out_size(rect, s.height, s.aspect)
+            blur_bg = abs((rect[2] / max(1, rect[3])) / ASPECTS[s.aspect] - 1.0) > 0.02
+            frame = apply_view(base, rect, W, H, False, blur_bg=blur_bg)
+            if s.sub:
+                font = find_font("en", s.font)
+                if font:
+                    txt = clean_text(script or "", "en")
+                    sample = (split_for_sub(txt, lang="en")[0] if txt
+                              else "She thinks everything is finally over. Then the door opens.")
+                    ov = build_overlay(sample, W, H, font,
+                                       max(16, int(_sub_base(W, H) * s.sub_size / 100)),
+                                       s.sub_pos, alpha=int(s.sub_alpha), color=GOLD,
+                                       is_mm=False, box=s.sub_box)
+                    if ov:
+                        blend_overlay(frame, ov, (float(preview_time or 0.0) / PREVIEW_SECS)
+                                      if s.sub_sweep else None)
+            out = os.path.join(BASE, f"revenge_preview_{uuid.uuid4().hex[:10]}.png")
+            cv2.imwrite(out, frame)
+            return out
+        except Exception as ex:
+            log(f"Revenge preview error: {ex}")
+            gr.Warning(f"Preview error: {str(ex)[:200]}")
+            return None
+
+    def on_mode(m, lang_name):
+        if m == "Revenge Eng":
+            v = voices_for("en")
+            return (gr.update(visible=True), gr.update(visible=False), gr.update(visible=False),
+                    gr.update(choices=v, value="en-US-EmmaNeural"), gr.update(value=0))
+        code = LANGS[lang_name]
+        v = voices_for(code)
+        return (gr.update(visible=False), gr.update(visible=True), gr.update(visible=True),
+                gr.update(choices=v, value=v[0]), gr.update(value=LANG_CONF[code]["rate"]))
+
     def render_started():
         return "⏳ အသံထုတ် + Video ပေါင်းနေတယ်... ခဏစောင့်ပါ"
 
@@ -3362,11 +3725,10 @@ def launch_ui():
                     f"Whisper → Gemini → TTS (Edge / Nara offline) → Smart Sync → စာတန်း · Mirror=5s · Render=4 · Split=1.03min")
         pdir_state = gr.State("")
         height = gr.State(720)
-        quality = gr.Radio(["720p", "1080p", "မူရင်း HD"], value="720p",
-                           label="Video Quality (မူရင်း HD = resolution မကန့်သတ်)")
-        mode = gr.Radio(["Recap", "မြန်မာစာတန်းသီးသန့်", "မြန်မာစာတန်းထိုး + အသံ"], value="Recap",
+        mode = gr.Radio(["Recap", "Revenge Eng", "မြန်မာစာတန်းသီးသန့်"], value="Recap",
                         label="Output Mode (Default: Recap)")
-        aspect = gr.State("9:16")
+        aspect = gr.Radio(["9:16", "16:9"], value="9:16",
+                          label="Video Ratio (9:16 = TikTok/Reels · 16:9 = YouTube)")
         fps = gr.State(24)
         preset = gr.State("ultrafast")
         crop = gr.State(True)
@@ -3385,128 +3747,183 @@ def launch_ui():
             max_speed = gr.State(1.25)
             lang.change(on_lang_change, lang, [voice, rate])
 
-        # Background music controls are intentionally hidden; voice-only output is used.
+        # Optional source-video background track (Demucs removes source vocals).
+        bg_original = gr.Checkbox(False, label="🎼 မူရင်း background အသံ သုံးမယ် (လူသံဖယ်ပြီး sync လုပ်မယ်)")
+        bg_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.1,
+                           label="Background အသံ ပမာဏ (1.0 = ပုံမှန်)")
         bgm_file = gr.State("")
         bgm_vol = gr.State(0.25)
         voice_db = gr.State(0)
         duck = gr.State(True)
 
-        gr.Markdown("### 📥 Video")
-        url = gr.Textbox(label="Video link (YouTube / TikTok / Rednote) — paste ပြီး Enter",
-                         placeholder="https://...")
-        video_upload = gr.Video(label="ဒါမှမဟုတ် Video ဖိုင် Upload လုပ်ပါ",
-                                sources=["upload"],
-                                format="mp4")
-        b_fetch = gr.Button("⬇️ Video ဆွဲ / Upload + Preview")
-        status_fetch = gr.Markdown()
+        with gr.Group(visible=False) as rev_group:
+            gr.Markdown("### Revenge Eng — Image / Video + English Script")
+            rev_media = gr.File(label="Upload image or video",
+                                file_types=["image", "video"], type="filepath")
+            rev_script = gr.Textbox(label="TTS Script (English)", lines=10,
+                                    placeholder="Paste your English script here...")
+            gr.Markdown("#### Preview — adjust subtitle placement before rendering")
+            rev_preview = gr.Image(label="Revenge preview", type="filepath", interactive=False)
+            rev_preview_time = gr.Slider(
+                0.0, PREVIEW_SECS, value=0.0, step=0.5,
+                label="Preview time (video only)")
+            with gr.Accordion("Subtitle settings", open=True):
+                with gr.Row():
+                    rev_sub = gr.Checkbox(True, label="Subtitles")
+                    rev_blur_box = gr.Checkbox(True, label="Blur box")
+                    rev_sweep = gr.Checkbox(True, label="Music sweep")
+                rev_sub_size = gr.Slider(3.0, 12.0, value=7.0, step=0.5,
+                                         label="Subtitle size (% width)")
+                rev_sub_pos = gr.Slider(0, 100, value=90, step=1,
+                                        label="Subtitle position (0=top, 100=bottom)")
+            rev_bgm_file = gr.File(label="Background audio (optional)",
+                                   file_types=["audio"], type="filepath")
+            rev_bgm_vol = gr.Slider(0.0, 1.0, value=0.15, step=0.05,
+                                    label="Background audio volume")
+            b_rev = gr.Button("Generate Revenge Video (voice + subtitles)", variant="primary")
+            rev_status = gr.Markdown()
+            rev_video = gr.Video(label="Result", autoplay=True)
+            rev_dl = gr.File(label="Download MP4")
 
-        gr.Markdown("### 🎨 Preview")
-        pv_img = gr.Image(label="Preview (ရလဒ်)", type="filepath", interactive=False)
-        # Visible time control: move through the first 5 seconds and refresh the frame.
-        pv_t = gr.Slider(0.0, PREVIEW_SECS, value=0.0, step=0.1,
-                         label="⏱️ Preview အချိန် (0–30 စက္ကန့်)", visible=True)
 
-        with gr.Accordion("✂️ Video Crop (အလယ် video)", open=False):
-            crop_l = gr.Slider(0, 40, value=0, step=0.5, label="ဘယ်ဘက် ဖြတ် %")
-            crop_r = gr.Slider(0, 40, value=0, step=0.5, label="ညာဘက် ဖြတ် %")
-            crop_t = gr.Slider(0, 40, value=0, step=0.5, label="အပေါ် ဖြတ် %")
-            crop_b = gr.Slider(0, 40, value=0, step=0.5, label="အောက် ဖြတ် %")
+        with gr.Column(visible=True) as recap_group:
+            quality = gr.Radio(["720p", "1080p", "မူရင်း HD"], value="720p",
+                               label="Video Quality (မူရင်း HD = resolution မကန့်သတ်)")
+            gr.Markdown("### 📥 Video")
+            url = gr.Textbox(label="Video link (YouTube / TikTok / Rednote) — paste ပြီး Enter",
+                             placeholder="https://...")
+            video_upload = gr.Video(label="🎬 Video တင်ပြီး ဒီ player ပေါ်မှာ စာတန်း ချိန်ပါ",
+                                    sources=["upload"], format="mp4",
+                                    elem_id="recap-video-upload")
+            b_fetch = gr.Button("⬇️ Video ဆွဲ / Upload + Preview")
+            status_fetch = gr.Markdown()
 
-        # Only subtitles in UI (mirror / render workers hidden)
-        with gr.Accordion("🎛️ စာတန်း", open=False):
-            with gr.Row():
-                sub = gr.Checkbox(True, label="စာတန်း")
-                blur_box = gr.Checkbox(True, label="Blur box")
-                sweep = gr.Checkbox(True, label="🎵 Music sweep")
-                flip = gr.Checkbox(True, label="Mirror")
-                punch = gr.State(False)
-            sub_size = gr.Slider(3.0, 12.0, value=7.0, step=0.5, label="စာအရွယ် (% width)")
-            sub_pos = gr.Slider(0, 100, value=90, step=1, label="စာတန်း နေရာ (0=အပေါ် 100=အောက်)")
-            zoom = gr.Slider(1.0, 1.25, value=1.0, step=0.01, label="Zoom")
+            # Kept as a hidden backend target for compatibility; the editable preview is the video player above.
+            pv_img = gr.Image(label="9:16 Preview (blur)", type="filepath",
+                              interactive=False, visible=True)
+            # Internal time state only; no visible preview-time slider.
+            pv_t = gr.State(0.0)
 
-        part_labels = gr.Checkbox(True, label="Part စာတန်း ပြရန်")
-        pv_in = [pdir_state, lang, height, aspect, zoom, crop, flip, sub, sub_size, sub_pos,
-                 sweep, crop_l, crop_r, crop_t, crop_b, pv_t, part_labels]
-        # Subtitle position is controlled by the visible slider below.
-        fetch_job = gr.State("")
-        fetch_timer = gr.Timer(1.0, active=False)
-        quality.change(lambda q: _quality_height(q), quality, height)
-        for trig in (url.submit, b_fetch.click, video_upload.change):
-            trig(start_fetch, [url, video_upload, quality],
-                 [fetch_job, status_fetch, fetch_timer])
-        fetch_timer.tick(poll_fetch, [fetch_job] + pv_in[1:],
-                         [pdir_state, status_fetch, pv_img, fetch_timer],
-                         show_progress="hidden")
-        for c in (sub_size, sub_pos, zoom, sub, sweep, flip, lang,
-                  crop_l, crop_r, crop_t, crop_b, pv_t):
-            c.change(preview_auto, pv_in, pv_img,
-                     trigger_mode="always_last", show_progress="hidden", queue=True)
+            # Keep the slider inputs and IDs for the video overlay's drag-to-crop controls,
+            # but hide their visible UI with CSS above.
+            crop_l = gr.Slider(0, 40, value=0, step=0.5, label="ဘယ်ဘက် ဖြတ် %", elem_id="crop-left")
+            crop_r = gr.Slider(0, 40, value=0, step=0.5, label="ညာဘက် ဖြတ် %", elem_id="crop-right")
+            crop_t = gr.Slider(0, 40, value=0, step=0.5, label="အပေါ် ဖြတ် %", elem_id="crop-top")
+            crop_b = gr.Slider(0, 40, value=0, step=0.5, label="အောက် ဖြတ် %", elem_id="crop-bottom")
 
-        gr.Markdown("### 1️⃣ စာသားထုတ်")
-        b1 = gr.Button("1️⃣ စာသားထုတ် (Whisper)", variant="primary")
-        status1 = gr.Markdown()
-        trans_job = gr.State("")
-        trans_timer = gr.Timer(1.0, active=False)
-        chunks_state = gr.State([])
-        parts_state = gr.State({})
+            # Only subtitles in UI (mirror / render workers hidden)
+            with gr.Accordion("🎛️ စာတန်း", open=False):
+                with gr.Row():
+                    sub = gr.Checkbox(True, label="စာတန်း", elem_id="subtitle-enabled")
+                    blur_box = gr.Checkbox(True, label="Blur box", elem_id="subtitle-blur-box")
+                    sweep = gr.Checkbox(True, label="🎵 Music sweep")
+                    flip = gr.Checkbox(True, label="Mirror")
+                    punch = gr.State(False)
+                sub_size = gr.Slider(3.0, 12.0, value=7.0, step=0.5, label="စာအရွယ် (% width)", elem_id="subtitle-size")
+                sub_pos = gr.Slider(0, 100, value=90, step=1, label="စာတန်း နေရာ (video ပေါ်ဆွဲချိန်ပါ)", elem_id="subtitle-position")
+                zoom = gr.Slider(1.0, 1.25, value=1.0, step=0.01, label="Zoom")
 
-        with gr.Accordion(f"📋 Prompt အပိုင်းများ ({CHUNK} ကြောင်းစီ)", open=False):
+            part_labels = gr.Checkbox(True, label="Part စာတန်း ပြရန်")
+            pv_in = [pdir_state, lang, height, aspect, zoom, crop, flip, sub, sub_size, sub_pos,
+                     sweep, crop_l, crop_r, crop_t, crop_b, pv_t, part_labels]
+            # Subtitle position and crop are manipulated directly on the video player.
+            fetch_job = gr.State("")
+            fetch_timer = gr.Timer(1.0, active=False)
+            for c in (lang, aspect, zoom, flip, sub, sub_size, sub_pos, sweep,
+                      crop_l, crop_r, crop_t, crop_b, part_labels):
+                c.change(preview_auto, pv_in, pv_img,
+                         show_progress="hidden", trigger_mode="always_last")
+            quality.change(lambda q: _quality_height(q), quality, height).then(
+                preview_auto, pv_in, pv_img, show_progress="hidden")
+            for trig in (url.submit, b_fetch.click, video_upload.upload):
+                trig(start_fetch, [url, video_upload, quality],
+                     [fetch_job, status_fetch, fetch_timer])
+            fetch_timer.tick(poll_fetch, [fetch_job] + pv_in[1:],
+                             [pdir_state, status_fetch, pv_img, pv_t, fetch_timer, video_upload],
+                             show_progress="hidden")
 
-            @gr.render(inputs=chunks_state)
-            def show_chunks(chunks):
-                if not chunks:
-                    gr.Markdown("_1️⃣ နှိပ်ပြီးရင် Prompt အပိုင်းတွေ ဒီမှာ ပေါ်မယ်_")
-                    return
-                for k, c in enumerate(chunks):
-                    with gr.Accordion(f"Part {k + 1}/{len(chunks)} · [{c['lo']} – {c['hi'] - 1}]",
-                                      open=False):
-                        gr.Textbox(value=c["text"], lines=3, max_lines=5, interactive=False,
-                                   show_copy_button=True, label="① Prompt")
-                        box = gr.Textbox(label=f"② Gemini ရလဒ် Part {k + 1}", lines=3, max_lines=5)
-                        st = gr.Markdown("⏳ မဖြည့်သေး")
-                        box.change(make_setter(c["lo"], c["hi"]), [box, parts_state], [parts_state, st])
+            gr.Markdown("### 1️⃣ စာသားထုတ်")
+            b1 = gr.Button("1️⃣ စာသားထုတ် (Whisper)", variant="primary")
+            status1 = gr.Markdown()
+            trans_job = gr.State("")
+            trans_timer = gr.Timer(1.0, active=False)
+            chunks_state = gr.State([])
+            parts_state = gr.State({})
 
-        gr.Markdown("### 2️⃣ Output")
-        b2 = gr.Button("2️⃣ အသံထုတ် + Video ပေါင်း", variant="primary")
-        status2 = gr.Markdown()
-        video = gr.Video(label="ရလဒ်", autoplay=True)
-        dl = gr.File(label="⬇️ Download MP4 (အပိုင်းခွဲ ဖိုင်များ)", file_count="multiple")
-        if hasattr(gr, "DownloadButton"):
-            final_download = gr.DownloadButton("⬇️ Final video တိုက်ရိုက် Download")
-        else:
-            final_download = gr.File(label="⬇️ Final video တိုက်ရိုက် Download", file_count="single")
-        gr.Markdown("### #️⃣ နောက်ဆုံး Gemini Part ထဲက Hashtag ၅ ခု")
-        hashtag_btn = gr.Button("#️⃣ AI ထုတ်ပေးထားတဲ့ Hashtag တွေပြရန်")
-        hashtag_output = gr.Textbox(
-            label="Copy လုပ်ရန် Hashtag ၅ ခု",
-            lines=2,
-            interactive=False,
-            show_copy_button=True,
-        )
-        hashtag_btn.click(extract_hashtags_from_parts, [parts_state, translated, lang], hashtag_output)
-        b3 = gr.Button("🗑️ အသစ်ပြန်စ")
+            with gr.Accordion(f"📋 Prompt အပိုင်းများ ({CHUNK} ကြောင်းစီ)", open=False):
 
-        b1.click(start_step1, [url, video_upload, mode, lang, model, src_lang, max_min, quality],
-                 [trans_job, status1, trans_timer, b1, pdir_state, chunks_state,
-                  parts_state, translated, video, dl, status2, hashtag_output])
-        trans_timer.tick(poll_step1, trans_job,
-                         [pdir_state, status1, chunks_state, parts_state, trans_timer, b1],
-                         show_progress="hidden")
-        render_inputs = [pdir_state, translated, parts_state, mode, lang, voice, rate, workers,
-                         bgm_file, bgm_vol, voice_db, duck,
-                         height, aspect, fps, preset, max_speed, crop, flip, zoom,
-                         sub, blur_box, sub_size, sub_pos, sweep, punch, part_labels,
-                         crop_l, crop_r, crop_t, crop_b]
-        b2.click(render_started, None, status2, queue=False).then(
-            step2, render_inputs, [video, dl, status2, final_download])
-        b3.click(reset_all, pdir_state,
-                 [url, pdir_state, status_fetch, status1, chunks_state, parts_state, translated,
-                  pv_img, video, dl, status2, fetch_job, trans_job, fetch_timer, trans_timer, b1,
-                  hashtag_output])
+                @gr.render(inputs=chunks_state)
+                def show_chunks(chunks):
+                    if not chunks:
+                        gr.Markdown("_1️⃣ နှိပ်ပြီးရင် Prompt အပိုင်းတွေ ဒီမှာ ပေါ်မယ်_")
+                        return
+                    for k, c in enumerate(chunks):
+                        with gr.Accordion(f"Part {k + 1}/{len(chunks)} · [{c['lo']} – {c['hi'] - 1}]",
+                                          open=False):
+                            gr.Textbox(value=c["text"], lines=3, max_lines=5, interactive=False,
+                                       show_copy_button=True, label="① Prompt")
+                            box = gr.Textbox(label=f"② Gemini ရလဒ် Part {k + 1}", lines=3, max_lines=5)
+                            st = gr.Markdown("⏳ မဖြည့်သေး")
+                            box.change(make_setter(c["lo"], c["hi"]), [box, parts_state], [parts_state, st])
+
+            gr.Markdown("### 2️⃣ Output")
+            b2 = gr.Button("2️⃣ အသံထုတ် + Video ပေါင်း", variant="primary")
+            status2 = gr.Markdown()
+            video = gr.Video(label="ရလဒ်", autoplay=True)
+            dl = gr.File(label="⬇️ Download MP4 (အပိုင်းခွဲ ဖိုင်များ)", file_count="multiple")
+            if hasattr(gr, "DownloadButton"):
+                final_download = gr.DownloadButton("⬇️ Final video တိုက်ရိုက် Download")
+            else:
+                final_download = gr.File(label="⬇️ Final video တိုက်ရိုက် Download", file_count="single")
+            gr.Markdown("### #️⃣ နောက်ဆုံး Gemini Part ထဲက Hashtag ၅ ခု")
+            hashtag_btn = gr.Button("#️⃣ AI ထုတ်ပေးထားတဲ့ Hashtag တွေပြရန်")
+            hashtag_output = gr.Textbox(
+                label="Copy လုပ်ရန် Hashtag ၅ ခု",
+                lines=2,
+                interactive=False,
+                show_copy_button=True,
+            )
+            hashtag_btn.click(extract_hashtags_from_parts, [parts_state, translated, lang], hashtag_output)
+            b3 = gr.Button("🗑️ အသစ်ပြန်စ")
+            mode.change(on_mode, [mode, lang], [rev_group, recap_group, lang, voice, rate])
+            b_rev.click(lambda: "Generating audio and video...", None, rev_status,
+                        queue=False).then(
+                revenge_run,
+                [rev_media, rev_script, lang, voice, rate, aspect, height, rev_sub,
+                 rev_blur_box, rev_sub_size, rev_sub_pos, rev_sweep, rev_bgm_file, rev_bgm_vol],
+                [rev_video, rev_dl, rev_status])
+            revenge_preview_inputs = [rev_media, rev_script, aspect, height, rev_sub, rev_blur_box,
+                                      rev_sub_size, rev_sub_pos, rev_sweep, rev_preview_time]
+            for c in (rev_media, aspect, rev_sub, rev_blur_box, rev_sub_size,
+                      rev_sub_pos, rev_sweep, rev_preview_time):
+                c.change(revenge_preview, revenge_preview_inputs, rev_preview,
+                         show_progress="hidden", queue=True)
+            rev_media.upload(revenge_preview, revenge_preview_inputs, rev_preview,
+                             show_progress="hidden")
+            rev_script.blur(revenge_preview, revenge_preview_inputs, rev_preview,
+                            show_progress="hidden")
+
+            b1.click(start_step1, [url, video_upload, mode, lang, model, src_lang, max_min, quality],
+                     [trans_job, status1, trans_timer, b1, pdir_state, chunks_state,
+                      parts_state, translated, video, dl, status2, hashtag_output])
+            trans_timer.tick(poll_step1, trans_job,
+                             [pdir_state, status1, chunks_state, parts_state, trans_timer, b1],
+                             show_progress="hidden")
+            render_inputs = [pdir_state, translated, parts_state, mode, lang, voice, rate, workers,
+                             bg_original, bg_vol, bgm_file, bgm_vol, voice_db, duck,
+                             height, aspect, fps, preset, max_speed, crop, flip, zoom,
+                             sub, blur_box, sub_size, sub_pos, sweep, punch, part_labels,
+                             crop_l, crop_r, crop_t, crop_b]
+            b2.click(render_started, None, status2, queue=False).then(
+                step2, render_inputs, [video, dl, status2, final_download])
+            b3.click(reset_all, pdir_state,
+                     [url, pdir_state, status_fetch, status1, chunks_state, parts_state, translated,
+                      pv_img, video, dl, status2, fetch_job, trans_job, fetch_timer, trans_timer, b1,
+                      hashtag_output])
 
     ok = set(inspect.signature(demo.launch).parameters)
     lk = {k: v for k, v in launch_kw.items() if k in ok}
-    demo.queue().launch(server_name="0.0.0.0", server_port=PORT, share=True, show_error=True, **lk)
+    demo.queue().launch(server_name="0.0.0.0", server_port=PORT, show_error=True, **lk)
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
@@ -3523,4 +3940,4 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:
         launch_ui()
     else:
-       main()
+        main()
